@@ -186,6 +186,10 @@ device_session={}
 device_session_sampled_at=0
 device_control_generation=None
 device_manual_control=False
+device_control_sampled_at=None
+heartbeat_expires_at=None
+device_epoch=0
+FRESH_SECONDS=10
 control_state=provider.controls.get('owner',ControlState())
 operator_owner=None
 
@@ -204,33 +208,126 @@ control_update_lock=asyncio.Lock()
 # On a restart during manual ownership, let any previously delivered command expire.
 unconfirmed_until=time.monotonic()+30 if control_state.owner=='xiaoman' else 0
 
+def control_fresh(now):
+    return device_control_sampled_at is not None and 0 <= now-device_control_sampled_at < FRESH_SECONDS
+
+def session_remaining_ms(now):
+    if not device_session:
+        return None
+    remaining=device_session['remaining_ms']-int((now-device_session_sampled_at)*1000)
+    if heartbeat_expires_at is not None:
+        remaining=min(remaining, int((heartbeat_expires_at-now)*1000))
+    return max(0,remaining)
+
+def device_blockers(now):
+    # The legacy heartbeat_fresh also counts polls. Require independent evidence.
+    if not last_seen or not 0 <= time.time()-last_seen < FRESH_SECONDS:
+        yield 'phone_offline'
+    if not device_session:
+        yield 'session_unknown'
+    else:
+        if not session_remaining_ms(now):
+            yield 'session_expired'
+        if not 0 <= now-device_session_sampled_at < FRESH_SECONDS:
+            yield 'poll_stale'
+    if device_control_sampled_at is None:
+        yield 'device_control_unknown'
+    elif not control_fresh(now):
+        yield 'device_control_stale'
+    if device_manual_control:
+        yield 'device_manual_control'
+    if now < unconfirmed_until:
+        yield 'outcome_unconfirmed'
+
 def control_reply():
-    return {'owner':control_state.owner,'operator_owner':operator_owner,'in_flight':lock.locked(),
-        'safe_to_operate':control_state.owner=='xiaoman' and control_persisted and not lock.locked() and time.monotonic()>=unconfirmed_until,
-        'outcome_unconfirmed':time.monotonic()<unconfirmed_until}
+    now=time.monotonic()
+    busy=lock.locked()
+    blockers=list(device_blockers(now))
+    if control_state.owner!='ashui':
+        blockers.append('manual_owner')
+    if not control_persisted:
+        blockers.append('control_write_incomplete')
+    if control_update_lock.locked():
+        blockers.append('control_update_in_progress')
+    if operator_owner and operator_owner!=current_operator():
+        blockers.append('other_operator')
+    if busy:
+        blockers.append('in_flight')
+    return {'owner':control_state.owner,'operator_owner':operator_owner,'in_flight':busy,
+        'safe_to_operate':control_state.owner=='xiaoman' and control_persisted and not busy and now>=unconfirmed_until,
+        'outcome_unconfirmed':now<unconfirmed_until,
+        'control_persisted':control_persisted,
+        'device_manual_control':device_manual_control if device_control_generation is not None else None,
+        'local_control_generation':device_control_generation,
+        'device_control_fresh':control_fresh(now),
+        'control_sample_age_seconds':round(now-device_control_sampled_at,3) if device_control_sampled_at is not None else None,
+        'poll_age_seconds':round(now-device_session_sampled_at,3) if device_session else None,
+        'agent_blockers':blockers}
 
 def require_agent_control():
-    if control_state.owner!='ashui' or device_manual_control:
-        raise ValueError('Xiaoman has control. Do not read, click, type or retry. Wait for explicit release and then obtain a new observation.')
+    if control_state.owner!='ashui':
+        raise ValueError('Xiaoman has server control. Stop and wait for explicit handback. Do not retry.')
+    if device_manual_control:
+        raise ValueError('Xiaoman has taken local control on the phone. Stop. Server handback cannot release it.')
     if operator_owner and operator_owner!=current_operator():
         name={'ache':'助手','ling':'凌'}[operator_owner]
         raise ValueError(f'当前「{name}」正在使用小手机，请等待其交还后再操作')
+    if control_update_lock.locked() or not control_persisted:
+        raise ValueError('Control handoff incomplete. Stop and recheck status.')
 
 class CommandFailure(ValueError):
     def __init__(self, message, failure_kind, **details):
         super().__init__(message)
         self.details={'ok':False,'error':message,'failure_kind':failure_kind,**details}
 
+BLOCK_MESSAGES={
+    'phone_offline':'Phone offline or session stopped. Check the device session.',
+    'session_unknown':'No valid device session snapshot.',
+    'session_expired':'The temporary device session expired.',
+    'poll_stale':'The device session and allowlist snapshot are stale.',
+    'device_control_unknown':'Missing valid local control information from the device.',
+    'device_control_stale':'The local control heartbeat is stale.',
+    'device_manual_control':'The phone owner has taken local control.',
+    'outcome_unconfirmed':'A previous outcome is unconfirmed. Stop and verify it. Do not retry.',
+    'package_not_allowed':'Requested app is not in the phone-authorized allowed_packages.',
+}
+
+def check_device(action,args):
+    reason=next(device_blockers(time.monotonic()),None)
+    if reason is None and action=='open':
+        package=args.get('package')
+        if not package or package not in device_session['allowed_packages']:
+            reason='package_not_allowed'
+    if reason:
+        raise CommandFailure(BLOCK_MESSAGES[reason],reason,action_dispatched=False,
+            foreground_package=None,bridge_timing_ms={},merged_observe=False,roundtrip_count=0)
+
+def invalidate_device_context(reason):
+    # A later valid sample must never revive an old gesture or queued request.
+    global device_epoch,observation,observation_time,visual_binding
+    device_epoch+=1
+    observation=None
+    observation_time=0
+    visual_binding=None
+    while queue:
+        fut=waiting.get(queue.popleft()['id'])
+        if fut and not fut.done():
+            fut.set_exception(CommandFailure('Device state changed before delivery. Do not retry.',
+                reason,action_dispatched=False,roundtrip_count=0))
+
 
 async def command(action,args):
     global observation,observation_time,unconfirmed_until,visual_binding,operator_owner
     require_agent_control()
+    check_device(action,args)
+    issued_epoch=device_epoch
     issued_before_lock = observation_time if observation and args.get('observation_id') == observation else None
     async with lock:
         require_agent_control()
-        if time.time()-last_seen>10:
-            raise CommandFailure('Phone offline or session stopped. Open app and start a session.','phone_offline',
-                foreground_package=None,bridge_timing_ms={},merged_observe=False,roundtrip_count=0)
+        check_device(action,args)
+        if issued_epoch!=device_epoch:
+            raise CommandFailure('Device context changed while waiting. Do not retry.',
+                'control_generation_changed',action_dispatched=False)
         lock_at=time.time()
         actor=current_operator()
         if actor=='ling' and device_session.get('foreground_package')=='com.hexin.plat.android':
@@ -298,8 +395,14 @@ async def command(action,args):
                     foreground_package=result.get('foreground_package') or device_session.get('foreground_package'),
                     requested_package=result.get('requested_package'),source_package_hint=result.get('source_package_hint'),
                     bridge_timing_ms=result['bridge_timing_ms'],merged_observe=False,roundtrip_count=1)
-            if device_manual_control or dispatched_generation!=device_control_generation:
-                raise CommandFailure('Control changed while the command was in flight; read the screen again','control_generation_changed')
+            if device_manual_control or dispatched_generation!=device_control_generation or issued_epoch!=device_epoch:
+                raise CommandFailure('Device context changed after dispatch. Stop and verify. Do not retry.',
+                    'control_generation_changed',action_dispatched=True)
+            if control_state.owner!='ashui' and action=='observe':
+                raise CommandFailure('Manual takeover during observation. Stop.','manual_owner',action_dispatched=True)
+            if next(device_blockers(time.monotonic()),None):
+                raise CommandFailure('Device state no longer current after dispatch. Do not retry.',
+                    'device_state_changed',action_dispatched=True)
             if actor=='ling' and result.get('package')=='com.hexin.plat.android':
                 ling_market_observation(result)
             snapshot=result.pop('snapshot',None)
@@ -347,41 +450,52 @@ def timed_phone_tool(fn):
         timing={'request_id':request_trace.get(),
                 'server_elapsed_to_tool_return_ms':round((time.perf_counter()-request_started.get())*1000,1) if request_started.get() is not None else None,
                 'tool_total_ms':round((time.perf_counter()-began)*1000,1)}
-        logging.getLogger('ashui.timing').info(json.dumps({**timing,'tool':fn.__name__,'outcome':'ok'}))
+        payload={}
         if isinstance(result,dict):
+            payload=result
             result={**result,'tool_timing':timing}
         elif isinstance(result,list) and result and isinstance(result[0],TextContent):
             payload=json.loads(result[0].text)
             payload['tool_timing']=timing
             result=[TextContent(type='text',text=json.dumps(payload,ensure_ascii=False)),*result[1:]]
+        # Log fixed categories only. Never log device-supplied errors, packages or screens.
+        outcome='ok'
+        if payload.get('ok') is False or payload.get('launch_verified') is False:
+            outcome='failed'
+        elif payload.get('observation_error') or payload.get('status')=='dispatched':
+            outcome='unverified'
+        logging.getLogger('ashui.timing').info(json.dumps({**timing,'tool':fn.__name__,'outcome':outcome}))
         return result
     return wrapped
 
 @mcp.tool(annotations={'readOnlyHint':True,'openWorldHint':True})
 @timed_phone_tool
 async def phone_status()->dict:
-    """Check whether the owner has started a temporary phone session."""
-    return {'online':time.time()-last_seen<10,'operator':current_operator(),'last_seen_seconds_ago':int(time.time()-last_seen) if last_seen else None,
+    """Check device session, role, allowlist and control. online and heartbeat_fresh include polls. Require fresh device control, valid session and explicit authorization. safe_to_operate is for manual owner handoff only. Inspect agent_blockers and stop on any uncertainty. An empty list does not grant approval."""
+    remaining=session_remaining_ms(time.monotonic())
+    online=0 <= time.time()-last_seen < FRESH_SECONDS
+    return {'online':online,'operator':current_operator(),'last_seen_seconds_ago':int(time.time()-last_seen) if last_seen else None,
             'foreground_package':device_session.get('foreground_package') if device_session else None,
             'allowed_packages':device_session.get('allowed_packages') if device_session else None,
             'bridge_package':device_session.get('bridge_package') if device_session else None,
-            'remaining_seconds':max(0,(device_session.get('remaining_ms',0)-int((time.monotonic()-device_session_sampled_at)*1000))//1000) if device_session else None,
+            'remaining_seconds':remaining//1000 if remaining is not None else None,
             'session_expires_at':device_session.get('session_expires_at') if device_session else None,
-            'heartbeat_fresh':time.time()-last_seen<10,
+            'heartbeat_fresh':online,
             'auth_lookup_ms':auth_lookup_ms.get(),'control':control_reply(),
-            'device_session':{**device_session,'remaining_ms':max(0,device_session.get('remaining_ms',0)-int((time.monotonic()-device_session_sampled_at)*1000))} if device_session else None}
+            'device_session':{**device_session,'remaining_ms':remaining} if device_session else None}
 
 @mcp.tool(annotations={'readOnlyHint':False,'destructiveHint':False,'openWorldHint':True})
 @timed_phone_tool
 async def phone_take_control()->dict:
     """Give Xiaoman manual control across all Chat/Work clients. Block all new screen reads/actions, retaining connection/heartbeat. Wait until safe_to_operate=true before manual work. Never auto-release."""
-    global observation,observation_time,control_persisted,operator_owner
+    global observation,observation_time,control_persisted,operator_owner,visual_binding
     if current_operator()=='ling':
         raise ValueError('请由机主在手机端接管')
     async with control_update_lock:
         control_state.owner='xiaoman'
         operator_owner=None
         control_persisted=False
+        visual_binding=None
         observation=None;observation_time=0
         # Block in memory before the write; a storage failure never grants agent access.
         await asyncio.to_thread(provider.controls.__setitem__,'owner',ControlState(owner='xiaoman'))
@@ -390,32 +504,34 @@ async def phone_take_control()->dict:
             fut=waiting.get(item['id'])
             if fut and not fut.done(): fut.set_exception(ValueError('Xiaoman took control before command dispatch; do not retry.'))
             queue.remove(item)
-        return control_reply()
+    return control_reply()
 
 @mcp.tool(annotations={'readOnlyHint':True,'openWorldHint':True})
 @timed_phone_tool
 async def phone_control_status()->dict:
-    """Check control handoff without reading the phone screen. safe_to_operate=false means an in-flight or uncertain device operation remains."""
+    """Check control without reading the screen. safe_to_operate indicates manual owner handoff readiness only. It is false in assistant mode (ashui), during incomplete handoff, pending commands or uncertain outcomes. True means manual owner mode (xiaoman), which blocks assistant actions. Check device_manual_control, device_control_fresh, agent_blockers and phone_status separately. Stop on missing, stale or conflicting evidence. Status does not grant approval."""
     return control_reply()
 
 @mcp.tool(annotations={'readOnlyHint':False,'destructiveHint':False,'openWorldHint':True})
 @timed_phone_tool
 async def phone_release_control()->dict:
-    """Explicitly return control from Xiaoman. Invalidates all old observation IDs; obtain a fresh screen before continuing. Does not start or renew any browsing task."""
-    global observation,observation_time,operator_owner
-    if operator_owner and operator_owner!=current_operator():
-        require_agent_control()
-    if current_operator()=='ling' and control_state.owner=='xiaoman':
-        raise ValueError('请由机主在手机端交还')
+    """Only on explicit handback, release server manual control or the current role's claim. This cannot release local phone takeover or renew a task. Old observations expire. Recheck status and obtain a fresh screen before continuing."""
+    global observation,observation_time,operator_owner,visual_binding,device_epoch
     async with control_update_lock:
+        if operator_owner and operator_owner!=current_operator():
+            require_agent_control()
+        if current_operator()=='ling' and control_state.owner=='xiaoman':
+            raise ValueError('请由机主在手机端交还')
         if lock.locked() and operator_owner:
             raise ValueError('操作仍在进行，请等待回执再交还')
         if control_state.owner=='xiaoman' and not control_reply()['safe_to_operate']:
             raise ValueError('A device request is still in flight or unconfirmed. Do not resume yet.')
         await asyncio.to_thread(provider.controls.__setitem__,'owner',ControlState(owner='ashui'))
         control_state.owner='ashui';observation=None;observation_time=0
+        device_epoch+=1
+        visual_binding=None
         operator_owner=None
-        return control_reply()
+    return control_reply()
 
 def observation_content(result):
     result=dict(result); image=result.pop('image',None)
@@ -455,6 +571,8 @@ async def phone_video_frame()->list:
 
 async def action_with_observation(action,args,observe_after,text_only=True):
     started=time.perf_counter()
+    requested_package=args.get('package')
+    start_epoch=device_epoch
     version=device_session.get('apk_version')
     if observe_after and action in ('tap','swipe','back'):
         if version=='0.3.10':
@@ -481,26 +599,34 @@ async def action_with_observation(action,args,observe_after,text_only=True):
         await asyncio.sleep(0.3)
     before_read=time.perf_counter()
     try:
-        args={'include_image':visual_action or not text_only}
+        if start_epoch!=device_epoch:
+            raise CommandFailure('Control changed before readback.','control_generation_changed')
+        read_args={'include_image':visual_action or not text_only}
         if current_operator()=='ling' and device_session.get('foreground_package')=='com.hexin.plat.android':
-            args['include_image']=False
+            read_args['include_image']=False
         if visual_action:
-            args['visual_miniprogram']=True
-        observed=await command('observe',args)
+            read_args['visual_miniprogram']=True
+        observed=await command('observe',read_args)
     except Exception as error:
-        result['observation_error']='Action completed; read phone screen again before the next action.'
+        result['observation_error']='Action returned, but readback failed. Stop and verify control and outcome. Do not retry.'
         result['observation_failure_kind']=getattr(error,'details',{}).get('failure_kind','observation_failed')
         result['image_status']='not_requested' if text_only else 'capture_failed'
         result['roundtrip_count']+=getattr(error,'details',{}).get('roundtrip_count',0)
         result['action_chain_ms']={'action':action_ms,'settle':round((before_read-before_wait)*1000,1),'observe':round((time.perf_counter()-before_read)*1000,1)}
         return observation_content(result)
     observed['action_chain_ms']={'action':action_ms,'settle':round((before_read-before_wait)*1000,1),'observe':round((time.perf_counter()-before_read)*1000,1)}
-    if action=='open' and observed.get('package')!=args.get('package'):
-        observed.pop('observation_id',None)
-        observed.pop('image',None)
-        observed['ok']=False
-        observed['launch_verified']=False
-        observed['error']='Foreground changed after launch; do not act on this screen or retry launch blindly.'
+    if action=='open' and (not requested_package or observed.get('package')!=requested_package
+            or observed.get('observation_error') or not observed.get('observation_id')):
+        global observation,observation_time,visual_binding
+        if observation==observed.get('observation_id'):
+            observation=None
+            observation_time=0
+            visual_binding=None
+        # Never return content from an unrelated or unidentified foreground app.
+        observed={'ok':False,'launch_verified':False,'failure_kind':'foreground_unconfirmed',
+            'requested_package':requested_package,'package':observed.get('package'),
+            'action_chain_ms':observed['action_chain_ms'],
+            'error':'Foreground or observation unconfirmed after launch. Stop and verify. Do not retry.'}
     observed['merged_observe']=False
     observed['roundtrip_count']=2
     observed['action_result']=result
@@ -509,9 +635,7 @@ async def action_with_observation(action,args,observe_after,text_only=True):
 @mcp.tool(annotations={'readOnlyHint':False,'destructiveHint':False,'openWorldHint':True},structured_output=False)
 @timed_phone_tool
 async def phone_open_app(package:str,observe_after:bool=True,text_only:bool=True)->list:
-    """Launch only an owner-allowlisted app and return its fresh text screen/observation_id by default. No separate observe is needed after success. text_only=false includes a screenshot. Never log in, publish or send without user authorization."""
-    if device_session and time.time()-last_seen<10 and package not in device_session.get('allowed_packages',[]):
-        raise ValueError('Requested app is not in the phone-authorized allowed_packages; enable its switch on the phone. Selecting it in the console does not grant permission.')
+    """Launch one explicitly authorized, phone-allowlisted app. Default readback checks the foreground package and returns a new observation_id on success. text_only=false requests an image. Dispatch alone or failed readback is not confirmation. Stop on uncertainty and never retry automatically. Never log in, publish or send without user authorization."""
     return await action_with_observation('open',{'package':package},observe_after,text_only)
 
 @mcp.tool(annotations={'readOnlyHint':False,'destructiveHint':True,'openWorldHint':True},structured_output=False)
@@ -590,7 +714,8 @@ async def approve(request):
 
 @mcp.custom_route('/device/heartbeat',methods=['POST'])
 async def heartbeat(request):
-    global last_seen,device_control_generation,device_manual_control,observation,observation_time,visual_binding,operator_owner
+    global last_seen,device_control_generation,device_manual_control,operator_owner
+    global device_control_sampled_at,heartbeat_expires_at
     if not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+DEVICE):
         return JSONResponse({'error':'unauthorized'},status_code=401)
     try:
@@ -603,18 +728,24 @@ async def heartbeat(request):
             device_session['foreground_package']=foreground
         generation=meta.get('local_control_generation')
         manual=meta.get('manual_control')
+        now=time.monotonic()
         if type(generation) is int and generation>=0 and type(manual) is bool:
             if generation!=device_control_generation or manual!=device_manual_control:
-                observation=None;observation_time=0;visual_binding=None
+                invalidate_device_context('control_generation_changed')
                 operator_owner=None
-                for item in list(queue):
-                    fut=waiting.get(item['id'])
-                    if fut and not fut.done():
-                        fut.set_exception(ValueError('Device control changed before dispatch; do not retry.'))
-                    queue.remove(item)
+            elif not control_fresh(now) or (heartbeat_expires_at is not None and now>=heartbeat_expires_at):
+                invalidate_device_context('device_control_stale')
             device_control_generation=generation
             device_manual_control=manual
+            device_control_sampled_at=now
+            heartbeat_expires_at=now+remaining/1000
+        else:
+            device_control_sampled_at=None
+            invalidate_device_context('device_control_unknown')
     except (AttributeError,ValueError,TypeError):
+        device_control_sampled_at=None
+        heartbeat_expires_at=time.monotonic()
+        invalidate_device_context('invalid_heartbeat')
         return JSONResponse({'error':'invalid heartbeat'},status_code=400)
     last_seen=time.time()
     body = b'{"ok":true}'
@@ -623,24 +754,49 @@ async def heartbeat(request):
 @mcp.custom_route('/device/poll',methods=['POST'])
 async def poll(request):
     global last_seen,device_session,device_session_sampled_at
+    global device_control_sampled_at
     if not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+DEVICE): return JSONResponse({'error':'unauthorized'},status_code=401)
     try:
         meta=await request.json()
         remaining=meta.get('session_remaining_ms')
-        if type(remaining) is int and 0<=remaining<=120*60*1000 and re.fullmatch(r'0[.]3[.][0-9]{1,3}',str(meta.get('apk_version',''))):
-            device_session={'apk_version':meta['apk_version'],'remaining_ms':remaining,'session_expires_at':time.time()+remaining/1000,'foreground_package':str(meta.get('foreground_package',''))[:160],'allowed_packages':[v for v in meta.get('allowed_packages',[]) if isinstance(v,str) and len(v)<=160][:512],'bridge_package':str(meta.get('bridge_package',''))[:160]};device_session_sampled_at=time.monotonic()
-        else: device_session={}
+        packages=meta.get('allowed_packages')
+        if (type(remaining) is not int or not 0<=remaining<=120*60*1000
+                or not re.fullmatch(r'0[.]3[.][0-9]{1,3}',str(meta.get('apk_version','')))
+                or not isinstance(packages,list)):
+            raise ValueError('invalid session snapshot')
+        now=time.monotonic()
+        allowed=[v for v in packages if isinstance(v,str) and 0<len(v)<=160][:512]
+        if not remaining or (device_session and not session_remaining_ms(now)):
+            device_control_sampled_at=None
+            invalidate_device_context('session_expired')
+        elif device_session and now-device_session_sampled_at>=FRESH_SECONDS:
+            invalidate_device_context('poll_stale')
+        elif device_session and set(allowed)!=set(device_session['allowed_packages']):
+            invalidate_device_context('allowlist_changed')
+        device_session={'apk_version':meta['apk_version'],'remaining_ms':remaining,
+            'session_expires_at':time.time()+remaining/1000,
+            'foreground_package':str(meta.get('foreground_package',''))[:160],
+            'allowed_packages':allowed,'bridge_package':str(meta.get('bridge_package',''))[:160]}
+        device_session_sampled_at=now
     except (AttributeError,ValueError,TypeError):
         device_session={}
+        device_control_sampled_at=None
+        invalidate_device_context('session_unknown')
     last_seen=time.time()
     deadline=asyncio.get_running_loop().time()+POLL_WAIT_SECONDS
     while True:
         while queue:
             item=queue.popleft()
-            if item['id'] in waiting and item['expires_at']>time.time():
-                if control_state.owner!='ashui' or device_manual_control:
-                    fut=waiting[item['id']]
-                    if not fut.done(): fut.set_exception(ValueError('Manual control: command cancelled before delivery.'))
+            fut=waiting.get(item['id'])
+            if fut and not fut.done() and item['expires_at']>time.time():
+                if (control_state.owner!='ashui' or device_manual_control or not control_persisted
+                        or control_update_lock.locked() or operator_owner!=item['args'].get('operator')):
+                    fut.set_exception(ValueError('Control unavailable: command cancelled before delivery.'))
+                    continue
+                try:
+                    check_device(item['action'],item['args'])
+                except CommandFailure as error:
+                    fut.set_exception(error)
                     continue
                 command_clock[item['id']]['delivered']=time.perf_counter()
                 last_seen=time.time()
